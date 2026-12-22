@@ -1,0 +1,4 @@
+bin/
+bazel-*
+.DS_Store
+*.log

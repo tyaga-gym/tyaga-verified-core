@@ -1,0 +1,26 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, true, ◌&&◌
+
+abbrev pub clamp_nat : ℕ → ℕ → ℕ → ℕ
+clamp_nat v lo hi = cond (ltb v lo) lo (cond (ltb hi v) hi v)
+
+abbrev pub quantize_pm : ℕ → ℕ
+quantize_pm score = cond (leb 750 score) 1000 (cond (leb 420 score) 500 0)
+
+abbrev pub role_pm : ℕ → ℕ
+role_pm role = cond (eqb role 0) 1000 (cond (eqb role 1) 500 0)
+
+abbrev pub antagonist_conflict : ℕ → ℕ → Bool
+antagonist_conflict a b = leb 700 a && leb 700 b
+
+abbrev pub angles_ok : ℕ → ℕ → ℕ → Bool
+angles_ok bench_plus_30 plane torso =
+    leb bench_plus_30 120 && leb plane 90 && leb torso 90
+
+abbrev pub supported_axial_cap : Bool → ℕ → ℕ
+supported_axial_cap supported axial =
+    cond (supported && ltb 500 axial) 150 axial
+
+abbrev pub free_axial_floor : Bool → Bool → ℕ → ℕ
+free_axial_floor free_legs high_drive axial =
+    cond (free_legs && ltb axial 1000) (cond high_drive 1500 1000) axial

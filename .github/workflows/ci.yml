@@ -1,0 +1,13 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    uses: tyaga-app/.github/.github/workflows/rattle-verify.yml@main
+    with:
+      rattle_commit: main
+      image_name: ghcr.io/tyaga-app/tyaga-verified-core
+      push_image: ${{ github.ref == 'refs/heads/main' }}
