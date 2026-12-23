@@ -2,23 +2,24 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
 type VerifyRequest struct {
-	BenchAngleDeg       int  `json:"benchAngleDeg"`
-	ShoulderPlaneDeg    int  `json:"shoulderPlaneDeg"`
-	TorsoAngleDeg       int  `json:"torsoAngleDeg"`
-	RawSfrBase10        int  `json:"rawSfrBase10"`
-	RawSfrLong10        int  `json:"rawSfrLong10"`
-	AxialLoadPm         int  `json:"axialLoadPm"`
-	IsSupported         bool `json:"isSupported"`
-	IsFreeHeavyLegs     bool `json:"isFreeHeavyLegs"`
-	IsHighDrive         bool `json:"isHighDrive"`
-	AntagonistAPm       int  `json:"antagonistAPm"`
-	AntagonistBPm       int  `json:"antagonistBPm"`
-	MuscleScorePm       int  `json:"muscleScorePm"`
-	MuscleRoleCode      int  `json:"muscleRoleCode"` // 0=primary, 1=assistant, 2=stabilizer
+	BenchAngleDeg    int  `json:"benchAngleDeg"`
+	ShoulderPlaneDeg int  `json:"shoulderPlaneDeg"`
+	TorsoAngleDeg    int  `json:"torsoAngleDeg"`
+	RawSfrBase10     int  `json:"rawSfrBase10"`
+	RawSfrLong10     int  `json:"rawSfrLong10"`
+	AxialLoadPm      int  `json:"axialLoadPm"`
+	IsSupported      bool `json:"isSupported"`
+	IsFreeHeavyLegs  bool `json:"isFreeHeavyLegs"`
+	IsHighDrive      bool `json:"isHighDrive"`
+	AntagonistAPm    int  `json:"antagonistAPm"`
+	AntagonistBPm    int  `json:"antagonistBPm"`
+	MuscleScorePm    int  `json:"muscleScorePm"`
+	MuscleRoleCode   int  `json:"muscleRoleCode"` // 0=primary, 1=assistant, 2=stabilizer
 }
 
 type VerifyResponse struct {
@@ -68,7 +69,7 @@ func (r VerifyRequest) Validate() error {
 	return nil
 }
 
-// EncodeWireV1 encodes a request into the fixed-field ASCII protocol consumed by the Rattle CLI worker.
+// EncodeWireV1 encodes a request into the fixed-field ASCII protocol consumed by the Rust verifier CLI worker.
 func (r VerifyRequest) EncodeWireV1() string {
 	benchOffset := r.BenchAngleDeg + 30
 	if benchOffset < 0 {
@@ -92,85 +93,98 @@ func (r VerifyRequest) EncodeWireV1() string {
 	)
 }
 
+func parseStrictUint(raw string, index, min, max int) (int, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("field %d is empty", index)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("field %d must contain only ASCII digits: %q", index, raw)
+		}
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("field %d overflow: %w", index, err)
+	}
+	if v < min || v > max {
+		return 0, fmt.Errorf("field %d out of range [%d..%d]: %d", index, min, max, v)
+	}
+	return v, nil
+}
+
+func parseBit(raw string, index int) (bool, error) {
+	switch raw {
+	case "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("field %d must be 0 or 1: %q", index, raw)
+	}
+}
+
+func isQuantizedWeight(v int) bool {
+	return v == 0 || v == 500 || v == 1000
+}
+
+// ParseWireV1Response strictly validates one LF-terminated V1 response record.
 func ParseWireV1Response(line, engine string) (VerifyResponse, error) {
-	fields := strings.Split(strings.TrimSpace(line), "\t")
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		return VerifyResponse{}, fmt.Errorf("wire v1 response must end with one LF: %q", line)
+	}
+	record := line[:len(line)-1]
+	if strings.ContainsAny(record, "\r\n") {
+		return VerifyResponse{}, fmt.Errorf("wire v1 response contains multiple records or CR: %q", line)
+	}
+	fields := strings.Split(record, "\t")
 	if len(fields) != 8 || fields[0] != "V1" {
 		return VerifyResponse{}, fmt.Errorf("invalid wire v1 response: %q", line)
 	}
-	var vals [7]int
-	for i := 0; i < 7; i++ {
-		if _, err := fmt.Sscanf(fields[i+1], "%d", &vals[i]); err != nil {
-			return VerifyResponse{}, fmt.Errorf("invalid field %d: %w", i+1, err)
-		}
-	}
-	return VerifyResponse{
-		AnglesValid:         vals[0] == 1,
-		AntagonistConflict:  vals[1] == 1,
-		SfrBase10:           vals[2],
-		SfrLong10:           vals[3],
-		AxialLoadPm:         vals[4],
-		QuantizedWeightPm:   vals[5],
-		ExpectedRoleWeight:  vals[6],
-		WireProtocolVersion: "v1",
-		Engine:              engine,
-	}, nil
-}
 
-// ReferenceVerify mirrors crates/verifier/src/lib.rt verbatim as a safe fallback
-// when the Rattle Linux binary is not mounted (e.g., local macOS dev without Docker).
-func ReferenceVerify(r VerifyRequest) VerifyResponse {
-	benchOffset := r.BenchAngleDeg + 30
-	anglesValid := benchOffset >= 0 && benchOffset <= 120 && r.ShoulderPlaneDeg <= 90 && r.TorsoAngleDeg <= 90
-	antagonistConflict := r.AntagonistAPm >= 700 && r.AntagonistBPm >= 700
-
-	sfrBase := r.RawSfrBase10
-	if sfrBase < 10 {
-		sfrBase = 10
-	} else if sfrBase > 100 {
-		sfrBase = 100
+	anglesValid, err := parseBit(fields[1], 1)
+	if err != nil {
+		return VerifyResponse{}, err
 	}
-	sfrLong := r.RawSfrLong10
-	if sfrLong < 10 {
-		sfrLong = 10
-	} else if sfrLong > sfrBase {
-		sfrLong = sfrBase
+	antagonistConflict, err := parseBit(fields[2], 2)
+	if err != nil {
+		return VerifyResponse{}, err
 	}
-
-	axial := r.AxialLoadPm
-	if r.IsFreeHeavyLegs && axial < 1000 {
-		if r.IsHighDrive {
-			axial = 1500
-		} else {
-			axial = 1000
-		}
+	sfrBase10, err := parseStrictUint(fields[3], 3, 10, 100)
+	if err != nil {
+		return VerifyResponse{}, err
 	}
-	if r.IsSupported && axial > 500 {
-		axial = 150
+	sfrLong10, err := parseStrictUint(fields[4], 4, 10, sfrBase10)
+	if err != nil {
+		return VerifyResponse{}, err
 	}
-
-	quantized := 0
-	if r.MuscleScorePm >= 750 {
-		quantized = 1000
-	} else if r.MuscleScorePm >= 420 {
-		quantized = 500
+	axialLoadPm, err := parseStrictUint(fields[5], 5, 0, 2000)
+	if err != nil {
+		return VerifyResponse{}, err
 	}
-
-	roleWeight := 0
-	if r.MuscleRoleCode == 0 {
-		roleWeight = 1000
-	} else if r.MuscleRoleCode == 1 {
-		roleWeight = 500
+	quantizedWeightPm, err := parseStrictUint(fields[6], 6, 0, 1000)
+	if err != nil {
+		return VerifyResponse{}, err
+	}
+	if !isQuantizedWeight(quantizedWeightPm) {
+		return VerifyResponse{}, fmt.Errorf("field 6 must be 0, 500, or 1000: %q", fields[6])
+	}
+	expectedRoleWeight, err := parseStrictUint(fields[7], 7, 0, 1000)
+	if err != nil {
+		return VerifyResponse{}, err
+	}
+	if !isQuantizedWeight(expectedRoleWeight) {
+		return VerifyResponse{}, fmt.Errorf("field 7 must be 0, 500, or 1000: %q", fields[7])
 	}
 
 	return VerifyResponse{
 		AnglesValid:         anglesValid,
 		AntagonistConflict:  antagonistConflict,
-		SfrBase10:           sfrBase,
-		SfrLong10:           sfrLong,
-		AxialLoadPm:         axial,
-		QuantizedWeightPm:   quantized,
-		ExpectedRoleWeight:  roleWeight,
+		SfrBase10:           sfrBase10,
+		SfrLong10:           sfrLong10,
+		AxialLoadPm:         axialLoadPm,
+		QuantizedWeightPm:   quantizedWeightPm,
+		ExpectedRoleWeight:  expectedRoleWeight,
 		WireProtocolVersion: "v1",
-		Engine:              "go-reference-fallback",
-	}
+		Engine:              engine,
+	}, nil
 }

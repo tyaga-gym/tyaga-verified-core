@@ -1,0 +1,7 @@
+.git
+.superpowers
+docs
+bin
+worker/target
+*.log
+.DS_Store

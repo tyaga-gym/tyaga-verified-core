@@ -1,0 +1,9 @@
+[package]
+name = "tyaga-verifier-worker"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "tyaga-verifier-worker"
+path = "src/main.rs"
+

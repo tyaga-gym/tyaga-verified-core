@@ -4,10 +4,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  packages: write
+
 jobs:
   verify:
-    uses: tyaga-app/.github/.github/workflows/rattle-verify.yml@main
+    uses: tyaga-gym/.github/.github/workflows/verifier-verify.yml@main
     with:
-      rattle_commit: main
-      image_name: ghcr.io/tyaga-app/tyaga-verified-core
+      image_name: ghcr.io/tyaga-gym/tyaga-verified-core
       push_image: ${{ github.ref == 'refs/heads/main' }}
