@@ -51,3 +51,6 @@ node tests/diff/lean-oracle.ts --require-ts
 ```
 
 Запуск в составе экосистемы (Docker Compose, профиль `verifier`): см. `tyaga-dev/README.md` (`make up-verifier`).
+
+## Лицензия
+Распространяется по **MIT + NO CLAUDE License (`MITNC-1.0`)** — см. [`LICENSE`](LICENSE).

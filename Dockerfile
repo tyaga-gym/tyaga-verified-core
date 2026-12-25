@@ -14,6 +14,7 @@ COPY shim/go.mod shim/*.go ./
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/tyaga-verifier-shim .
 
 FROM debian:bookworm-slim AS runtime
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
 RUN useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin verifier
 COPY --from=worker-builder /src/worker/target/release/tyaga-verifier-worker /usr/local/bin/tyaga-verifier-worker
 COPY --from=shim-builder /out/tyaga-verifier-shim /usr/local/bin/tyaga-verifier-shim
