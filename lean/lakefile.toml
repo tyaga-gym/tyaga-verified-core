@@ -1,0 +1,10 @@
+name = "tyaga-verifier-lean"
+version = "0.2.0"
+defaultTargets = ["TyagaVerifier", "tyaga-lean-oracle"]
+
+[[lean_lib]]
+name = "TyagaVerifier"
+
+[[lean_exe]]
+name = "tyaga-lean-oracle"
+root = "Main"

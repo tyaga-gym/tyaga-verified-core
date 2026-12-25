@@ -1,5 +1,5 @@
-# Multi-stage reproducible linux/amd64 build for tyaga-verified-core (Rust wire-v1 worker + Go HTTP shim).
-# Unit and differential checks cover the bounded fixed-point subset only and are NOT formal proofs.
+# Multi-stage reproducible linux/amd64 build for tyaga-verified-core (persistent Rust wire-v1/v2 worker pool + Go HTTP shim).
+# Covers wire-v1 (7-rule subset) and wire-v2 (all 15 invariants INV-01..INV-15); unit and differential checks are NOT formal proofs.
 
 FROM rust:1-bookworm AS worker-builder
 WORKDIR /src/worker

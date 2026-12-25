@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,7 +12,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -22,11 +21,10 @@ import (
 
 const (
 	maxBodyBytes         = 64 * 1024
-	maxWorkerStdoutBytes = 4096
-	maxWorkerStderrBytes = 4096
 	defaultWorkerTimeout = time.Second
 	workerWaitDelay      = 100 * time.Millisecond
 	workerEngine         = "rust-v1"
+	workerEngineV2       = "rust-v2"
 	defaultPort          = "8788"
 )
 
@@ -34,40 +32,7 @@ type Server struct {
 	workerBin     string
 	workerSha256  string
 	workerTimeout time.Duration
-}
-
-type limitedBuffer struct {
-	buf        bytes.Buffer
-	limit      int
-	overflow   bool
-	onOverflow func()
-}
-
-func newLimitedBuffer(limit int, onOverflow func()) *limitedBuffer {
-	return &limitedBuffer{limit: limit, onOverflow: onOverflow}
-}
-
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if l.buf.Len() < l.limit {
-		remain := l.limit - l.buf.Len()
-		if len(p) > remain {
-			l.buf.Write(p[:remain])
-			if !l.overflow {
-				l.overflow = true
-				if l.onOverflow != nil {
-					l.onOverflow()
-				}
-			}
-		} else {
-			l.buf.Write(p)
-		}
-	} else if !l.overflow {
-		l.overflow = true
-		if l.onOverflow != nil {
-			l.onOverflow()
-		}
-	}
-	return len(p), nil
+	pool          *workerPool
 }
 
 func computeFileSHA256(path string) (string, error) {
@@ -84,6 +49,17 @@ func computeFileSHA256(path string) (string, error) {
 }
 
 func NewServer(workerBin string) (*Server, error) {
+	poolSize, err := parsePoolSize(os.Getenv("VERIFIER_WORKERS"))
+	if err != nil {
+		return nil, err
+	}
+	return NewServerWithPoolSize(workerBin, poolSize)
+}
+
+func NewServerWithPoolSize(workerBin string, poolSize int) (*Server, error) {
+	if poolSize < 1 || poolSize > maxPoolWorkers {
+		return nil, fmt.Errorf("poolSize must be in [1..%d], got %d", maxPoolWorkers, poolSize)
+	}
 	if strings.TrimSpace(workerBin) == "" {
 		return nil, errors.New("VERIFIER_WORKER_BIN is required")
 	}
@@ -109,7 +85,14 @@ func NewServer(workerBin string) (*Server, error) {
 		workerBin:     absBin,
 		workerSha256:  digest,
 		workerTimeout: defaultWorkerTimeout,
+		pool:          newWorkerPool(absBin, poolSize),
 	}, nil
+}
+
+func (s *Server) Close() {
+	if s.pool != nil {
+		s.pool.Close()
+	}
 }
 
 func logJSON(fields map[string]any) {
@@ -129,43 +112,51 @@ func (s *Server) effectiveTimeout() time.Duration {
 }
 
 func (s *Server) runWorker(ctx context.Context, req VerifyRequest) (VerifyResponse, error) {
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, s.workerBin)
-	cmd.WaitDelay = workerWaitDelay
-	cmd.Stdin = strings.NewReader(req.EncodeWireV1())
-	stdout := newLimitedBuffer(maxWorkerStdoutBytes, cancel)
-	stderr := newLimitedBuffer(maxWorkerStderrBytes, cancel)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	err := cmd.Run()
-	if stdout.overflow {
-		return VerifyResponse{}, fmt.Errorf("verifier worker stdout exceeded %d bytes", maxWorkerStdoutBytes)
-	}
-	if stderr.overflow {
-		return VerifyResponse{}, fmt.Errorf("verifier worker stderr exceeded %d bytes", maxWorkerStderrBytes)
-	}
+	var parsed VerifyResponse
+	err := s.pool.Execute(ctx, req.EncodeWireV1(), maxWorkerV1StdoutBytes, func(line string) error {
+		resp, parseErr := ParseWireV1Response(line, workerEngine)
+		if parseErr != nil {
+			return parseErr
+		}
+		parsed = resp
+		return nil
+	})
 	if err != nil {
-		return VerifyResponse{}, fmt.Errorf("verifier worker failed: %w (stderr=%s)", err, strings.TrimSpace(stderr.buf.String()))
+		return VerifyResponse{}, err
 	}
-	return ParseWireV1Response(stdout.buf.String(), workerEngine)
+	return parsed, nil
 }
 
-func decodeVerifyRequest(r io.Reader) (VerifyRequest, error) {
-	var req *VerifyRequest
+func (s *Server) runWorkerV2(ctx context.Context, req VerifyV2Request) (VerifyV2Response, error) {
+	var parsed VerifyV2Response
+	err := s.pool.Execute(ctx, req.EncodeWireV2(), maxWorkerV2StdoutBytes, func(line string) error {
+		resp, parseErr := ParseWireV2Response(line, workerEngineV2)
+		if parseErr != nil {
+			return parseErr
+		}
+		parsed = resp
+		return nil
+	})
+	if err != nil {
+		return VerifyV2Response{}, err
+	}
+	return parsed, nil
+}
+
+func decodeJSONObject[T any](r io.Reader) (T, error) {
+	var zero T
+	var req *T
 	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		return VerifyRequest{}, err
+		return zero, err
 	}
 	if req == nil {
-		return VerifyRequest{}, errors.New("request body must be a JSON object")
+		return zero, errors.New("request body must be a JSON object")
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return VerifyRequest{}, errors.New("trailing data after JSON payload")
+		return zero, errors.New("trailing data after JSON payload")
 	}
 	return *req, nil
 }
@@ -180,16 +171,20 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		stats := s.pool.Stats()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           true,
 			"engine":       workerEngine,
+			"protocols":    []string{"v1", "v2"},
 			"binarySha256": s.workerSha256,
+			"poolSize":     stats.PoolSize,
+			"workerSpawns": stats.WorkerSpawns,
 		})
 	})
 	mux.HandleFunc("POST /v1/verify", func(w http.ResponseWriter, r *http.Request) {
 		limited := http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		defer limited.Close()
-		req, err := decodeVerifyRequest(limited)
+		req, err := decodeJSONObject[VerifyRequest](limited)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
 			return
@@ -201,6 +196,34 @@ func (s *Server) Handler() http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), s.effectiveTimeout())
 		defer cancel()
 		resp, err := s.runWorker(ctx, req)
+		if err != nil {
+			logJSON(map[string]any{
+				"level": "error",
+				"event": "verifier_worker_error",
+				"err":   err.Error(),
+			})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "verifier worker unavailable"})
+			return
+		}
+		w.Header().Set("X-Verifier-Binary-Sha256", s.workerSha256)
+		w.Header().Set("X-Verifier-Engine", resp.Engine)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	mux.HandleFunc("POST /v2/verify", func(w http.ResponseWriter, r *http.Request) {
+		limited := http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		defer limited.Close()
+		req, err := decodeJSONObject[VerifyV2Request](limited)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
+			return
+		}
+		if err := req.Validate(); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), s.effectiveTimeout())
+		defer cancel()
+		resp, err := s.runWorkerV2(ctx, req)
 		if err != nil {
 			logJSON(map[string]any{
 				"level": "error",
@@ -233,6 +256,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("init server: %v", err)
 	}
+	defer srv.Close()
+
 	httpSrv := &http.Server{
 		Addr:              ":" + port,
 		Handler:           srv.Handler(),
@@ -241,11 +266,25 @@ func main() {
 		WriteTimeout:      5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+		srv.Close()
+	}()
+
+	stats := srv.pool.Stats()
 	logJSON(map[string]any{
 		"level":        "info",
 		"event":        "shim_start",
 		"addr":         httpSrv.Addr,
 		"engine":       workerEngine,
+		"protocols":    []string{"v1", "v2"},
+		"poolSize":     stats.PoolSize,
 		"binarySha256": srv.workerSha256,
 	})
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
