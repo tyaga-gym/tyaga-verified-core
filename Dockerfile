@@ -8,7 +8,7 @@ COPY worker/src ./src
 COPY worker/tests ./tests
 RUN cargo test --locked && cargo build --release --locked
 
-FROM golang:1.24-bookworm AS shim-builder
+FROM golang:1.27-bookworm AS shim-builder
 WORKDIR /src/shim
 COPY shim/go.mod shim/*.go ./
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/tyaga-verifier-shim .
