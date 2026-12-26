@@ -907,7 +907,12 @@ async function runPeriodizationChecks(leanClient: LineOracleClient, requireTs: b
   // RestAdvice unknown Set 2+ never auto-increases
   const [restUnk] = await queryP1(leanClient, ["rest", 4, 0, 30, 250, 4000]);
   assert.equal(restUnk, "0");
-  checks += 8;
+  // v3 safety witnesses: coldGap & extended/superLong never allow bumps, P0 outranks P1 even at conf=0
+  const [coldDrop, coldStop, coldBump] = await queryP1(leanClient, ["v3intra", 5, 2, 3, 0, 1, 2, 0]);
+  assert.deepEqual([coldDrop, coldStop, coldBump], ["0", "0", "0"]);
+  const [p0El, p1El, p0Wins] = await queryP1(leanClient, ["arbiter", 0, 10, 1, 95]);
+  assert.deepEqual([p0El, p1El, p0Wins], ["1", "1", "1"]);
+  checks += 10;
 
   const coreDomainDir = resolve(REPO_ROOT, "..", "tyaga-core", "src", "domain");
   if (!existsSync(resolve(coreDomainDir, "LaidDupPlan.ts"))) {
@@ -927,6 +932,7 @@ async function runPeriodizationChecks(leanClient: LineOracleClient, requireTs: b
     { LaidV2Progression },
     { ProgressionEngine, toProgressionInventory },
     { IntraSessionAutoregulator },
+    { ConflictArbiter },
     { makeExerciseEntry, makeSets },
   ] = await Promise.all([
     import(pathToFileURL(resolve(coreDomainDir, "laidDupData.ts")).href),
@@ -936,6 +942,7 @@ async function runPeriodizationChecks(leanClient: LineOracleClient, requireTs: b
     import(pathToFileURL(resolve(coreDomainDir, "LaidV2Progression.ts")).href),
     import(pathToFileURL(resolve(coreDomainDir, "ProgressionEngine.ts")).href),
     import(pathToFileURL(resolve(coreDomainDir, "IntraSessionAutoregulator.ts")).href),
+    import(pathToFileURL(resolve(coreDomainDir, "ConflictArbiter.ts")).href),
     import(pathToFileURL(resolve(REPO_ROOT, "..", "tyaga-core", "src", "lib", "model.ts")).href),
   ]);
 
@@ -1492,6 +1499,109 @@ async function runPeriodizationChecks(leanClient: LineOracleClient, requireTs: b
     assert.equal(notifyBit === "1", tsCl.shouldNotify);
     assert.equal(dropBit === "1", tsCl.dropLastSet);
     checks++;
+  }
+
+  // 12. tyaga-core v3 Rest-Aware IntraSessionAutoregulator.evaluateV3 safety boundaries <-> Lean 4
+  const v3RestCodes = {
+    first_set: 0,
+    normal: 1,
+    short: 2,
+    extended: 3,
+    super_long: 4,
+    cold_gap: 5,
+    unknown: 6,
+  } as const;
+  for (const restClass of ["first_set", "normal", "short", "extended", "super_long", "cold_gap", "unknown"] as const) {
+    for (const setNumber of [1, 2, 3]) {
+      for (const actualReps of [2, 8, 14]) {
+        for (const hasJointPain of [false, true]) {
+          const tsV3 = IntraSessionAutoregulator.evaluateV3({
+            exerciseId: "bench",
+            isCompoundAxial: false,
+            tier: "compound",
+            loadMode: "total_external",
+            plannedWeight: 100,
+            targetReps: 8,
+            targetRIR: 2,
+            actualReps,
+            actualRIR: actualReps >= 12 ? 4 : 0,
+            remainingSetsCount: 2,
+            setNumber,
+            baseWeight: 100,
+            baseReps: 8,
+            baseRIR: 2,
+            actualRestSec: restClass === "short" ? 60 : restClass === "super_long" ? 300 : restClass === "cold_gap" ? 800 : 135,
+            plannedRestSec: 135,
+            restClass,
+            consecutiveFatigueDrops: 0,
+            hasJointPain,
+            isCircuit: false,
+          });
+          const [allowDropBit, allowStopBit, allowBumpBit] = await queryP1(leanClient, [
+            "v3intra",
+            v3RestCodes[restClass],
+            setNumber,
+            2,
+            false,
+            true,
+            0,
+            hasJointPain,
+          ]);
+          if (allowDropBit === "0") {
+            assert.equal(tsV3.loadDropPct < 0, false, `v3 drop safety violated restClass=${restClass} set=${setNumber}`);
+          }
+          if (allowStopBit === "0") {
+            assert.equal(tsV3.dropLastSet, false, `v3 Stop-Set safety violated restClass=${restClass} set=${setNumber}`);
+          }
+          if (allowBumpBit === "0") {
+            assert.notEqual(tsV3.status, "high_performance", `v3 bump guard violated restClass=${restClass} set=${setNumber} pain=${hasJointPain}`);
+          }
+          checks++;
+        }
+      }
+    }
+  }
+
+  // 13. tyaga-core v3 ConflictArbiter priority & confidence gating <-> Lean 4
+  const prioList = ["P0", "P1", "P2", "P3", "P4"] as const;
+  for (let ai = 0; ai < prioList.length; ai++) {
+    for (let bi = 0; bi < prioList.length; bi++) {
+      if (ai === bi) continue;
+      for (const confA of [20, 60, 90]) {
+        for (const confB of [20, 60, 90]) {
+          const candA = {
+            id: "a",
+            priority: prioList[ai],
+            domain: ai === 0 ? "joint_safety" : "progression",
+            rootCauseKey: "k-a",
+            confidence: confA / 100,
+            title: "A",
+            detail: "A",
+            suggestion: "A",
+          } as const;
+          const candB = {
+            id: "b",
+            priority: prioList[bi],
+            domain: bi === 0 ? "energy_safety" : "hypertrophy",
+            rootCauseKey: "k-b",
+            confidence: confB / 100,
+            title: "B",
+            detail: "B",
+            suggestion: "B",
+          } as const;
+          const arb = ConflictArbiter.arbitrate([candA as never, candB as never]);
+          const [elA, elB, aWins] = await queryP1(leanClient, ["arbiter", ai, confA, bi, confB]);
+          if (elA === "0") {
+            assert.notEqual(arb.primary?.id, "a");
+            assert.notEqual(arb.secondary?.id, "a");
+          }
+          if (elA === "1" && elB === "1") {
+            assert.equal(arb.primary?.id, aWins === "1" ? "a" : "b");
+          }
+          checks++;
+        }
+      }
+    }
   }
 
   console.log(`Lean P1 periodization/progression DRT differential check PASSED (Lean 4 <-> TypeScript): ${checks} checks, 0 mismatches.`);

@@ -220,6 +220,28 @@ private def parseConfirmedDir (s : String) (idx : Nat) : Except String Confirmed
   | 2 => pure .down
   | _ => throw s!"invalid ConfirmedDir code at field {idx}: {code}"
 
+private def parseV3RestClass (s : String) (idx : Nat) : Except String V3RestClass := do
+  let code ← parseNatRange s idx 0 6
+  match code with
+  | 0 => pure .firstSet
+  | 1 => pure .normal
+  | 2 => pure .short
+  | 3 => pure .extended
+  | 4 => pure .superLong
+  | 5 => pure .coldGap
+  | 6 => pure .unknown
+  | _ => throw s!"invalid V3RestClass code at field {idx}: {code}"
+
+private def parseArbiterPriority (s : String) (idx : Nat) : Except String ArbiterPriority := do
+  let code ← parseNatRange s idx 0 4
+  match code with
+  | 0 => pure .P0
+  | 1 => pure .P1
+  | 2 => pure .P2
+  | 3 => pure .P3
+  | 4 => pure .P4
+  | _ => throw s!"invalid ArbiterPriority code at field {idx}: {code}"
+
 private def handleRequestP1 (fields : Array String) : Except String String := do
   if fields.size < 2 then
     throw "expected P1 subcommand"
@@ -361,6 +383,29 @@ private def handleRequestP1 (fields : Array String) : Except String String := do
     let dev100 ← parseSignedIntRange fields[4]! 4 (-100000) 100000
     let (st, notify, dropLast) := intraStatusAndStopSet remainingSets targetReps dev100
     pure s!"P1\t{st.toCode}\t{boolBit notify}\t{boolBit dropLast}\n"
+  | "v3intra" =>
+    if fields.size != 9 then throw s!"expected 9 fields for P1 v3intra, got {fields.size}"
+    let rc ← parseV3RestClass fields[2]! 2
+    let setNumber ← parseNatRange fields[3]! 3 1 50
+    let remainingSets ← parseNatRange fields[4]! 4 0 50
+    let isCircuit ← parseBit fields[5]! 5
+    let isMixedSevere ← parseBit fields[6]! 6
+    let consecDrops ← parseNatRange fields[7]! 7 0 20
+    let hasJointPain ← parseBit fields[8]! 8
+    let allowsDrop := v3IntraAllowsLoadDrop rc setNumber isCircuit isMixedSevere consecDrops
+    let allowsStop := v3IntraAllowsStopSet rc setNumber remainingSets isCircuit
+    let allowsBump := v3IntraAllowsLoadIncrease rc setNumber hasJointPain
+    pure s!"P1\t{boolBit allowsDrop}\t{boolBit allowsStop}\t{boolBit allowsBump}\n"
+  | "arbiter" =>
+    if fields.size != 6 then throw s!"expected 6 fields for P1 arbiter, got {fields.size}"
+    let pa ← parseArbiterPriority fields[2]! 2
+    let confA ← parseNatRange fields[3]! 3 0 100
+    let pb ← parseArbiterPriority fields[4]! 4
+    let confB ← parseNatRange fields[5]! 5 0 100
+    let elA := arbiterEligible pa confA
+    let elB := arbiterEligible pb confB
+    let aHigher := arbiterHigherPriority pa pb confA confB
+    pure s!"P1\t{boolBit elA}\t{boolBit elB}\t{boolBit aHigher}\n"
   | other => throw s!"unknown P1 subcommand: {other}"
 
 private def handleLine (line : String) : Except String String := do

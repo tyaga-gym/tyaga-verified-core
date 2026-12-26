@@ -926,6 +926,73 @@ theorem stopSet_safety_invariant
             simp [hsev, hRem2]
           · cases hSev
 
+/-- 29. `evaluateV3` short-rest protection: on `setNumber ≥ 2` outside circuits, a first short-rest underperformance NEVER reduces load and NEVER triggers Stop-Set. -/
+theorem v3_short_rest_first_hit_blocks_drop_and_stopSet
+    (setNumber remainingSets : Nat) (isMixedSevere : Bool)
+    (hSet : setNumber ≥ 2) :
+    v3IntraAllowsLoadDrop .short setNumber false isMixedSevere 0 = false ∧
+    v3IntraAllowsStopSet .short setNumber remainingSets false = false := by
+  unfold v3IntraAllowsLoadDrop v3IntraAllowsStopSet
+  have h2 : decide (setNumber ≥ 2) = true := decide_eq_true hSet
+  constructor
+  · simp [h2]
+  · by_cases hrem : remainingSets < 2 <;> simp [hrem, h2]
+
+/-- 30. `evaluateV3` cold-gap safety: pauses > 12 min (`coldGap`) NEVER reduce load, NEVER trigger Stop-Set, and NEVER raise load. -/
+theorem v3_cold_gap_never_drops_or_stopSets_or_bumps
+    (setNumber remainingSets : Nat) (isCircuit isMixedSevere hasJointPain : Bool) (consecDrops : Nat) :
+    v3IntraAllowsLoadDrop .coldGap setNumber isCircuit isMixedSevere consecDrops = false ∧
+    v3IntraAllowsStopSet .coldGap setNumber remainingSets isCircuit = false ∧
+    v3IntraAllowsLoadIncrease .coldGap setNumber hasJointPain = false := by
+  refine ⟨rfl, ?_, ?_⟩
+  · unfold v3IntraAllowsStopSet
+    by_cases hrem : remainingSets < 2 <;> simp [hrem]
+  · unfold v3IntraAllowsLoadIncrease
+    cases hasJointPain <;> rfl
+
+/-- 31. `evaluateV3` Super-Rest Guard & P0 JointGuard veto: `extended`, `superLong`, `coldGap` or active joint pain NEVER allow intra-session weight bumps. -/
+theorem v3_super_rest_guard_and_joint_veto
+    (rc : V3RestClass) (setNumber : Nat) (hasJointPain : Bool)
+    (hVeto : rc = .extended ∨ rc = .superLong ∨ rc = .coldGap ∨ hasJointPain = true) :
+    v3IntraAllowsLoadIncrease rc setNumber hasJointPain = false := by
+  unfold v3IntraAllowsLoadIncrease
+  rcases hVeto with rfl | rfl | rfl | rfl
+  · cases hasJointPain <;> rfl
+  · cases hasJointPain <;> rfl
+  · cases hasJointPain <;> rfl
+  · simp
+
+/-- 32. `ConflictArbiter` P0 dominance: critical safety (`P0`) is NEVER gated by low confidence and strictly outranks `P1..P4`. -/
+theorem arbiter_p0_never_gated_and_outranks_lower
+    (confA confB : Nat) (b : ArbiterPriority) (hb : b ≠ .P0) :
+    arbiterEligible .P0 confA = true ∧
+    arbiterHigherPriority .P0 b confA confB = true ∧
+    arbiterHigherPriority b .P0 confB confA = false := by
+  refine ⟨rfl, ?_, ?_⟩
+  · unfold arbiterHigherPriority ArbiterPriority.rank
+    cases b
+    · exact absurd rfl hb
+    · simp
+    · simp
+    · simp
+    · simp
+  · unfold arbiterHigherPriority ArbiterPriority.rank
+    cases b
+    · exact absurd rfl hb
+    · simp
+    · simp
+    · simp
+    · simp
+
+/-- 33. `ConflictArbiter` confidence gating: non-`P0` candidates below 45% confidence are strictly suppressed. -/
+theorem arbiter_low_confidence_gated
+    (p : ArbiterPriority) (conf : Nat) (hp : p ≠ .P0) (hlow : conf < 45) :
+    arbiterEligible p conf = false := by
+  unfold arbiterEligible
+  have hpFalse : (p == .P0) = false := beq_false_of_ne hp
+  have hcFalse : decide (conf ≥ 45) = false := decide_eq_false (by omega)
+  simp [hpFalse, hcFalse]
+
 #print axioms staggered_stimulus_no_heavy_legs_deadlift_overlap
 #print axioms staggered_stimulus_no_heavy_press_overlap
 #print axioms staggered_stimulus_covers_all_three
@@ -954,5 +1021,10 @@ theorem stopSet_safety_invariant
 #print axioms detraining_monotone
 #print axioms intra_deadzone_silent_and_monotone
 #print axioms stopSet_safety_invariant
+#print axioms v3_short_rest_first_hit_blocks_drop_and_stopSet
+#print axioms v3_cold_gap_never_drops_or_stopSets_or_bumps
+#print axioms v3_super_rest_guard_and_joint_veto
+#print axioms arbiter_p0_never_gated_and_outranks_lower
+#print axioms arbiter_low_confidence_gated
 
 end TyagaVerifier

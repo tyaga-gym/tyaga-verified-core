@@ -451,4 +451,70 @@ def intraStatusAndStopSet
     else
       (.fatigued, true, false)
 
+/-- Rest classes modeled in `IntraSessionAutoregulator.evaluateV3` (`tyaga-core v3`). -/
+inductive V3RestClass where
+  | firstSet
+  | normal
+  | short
+  | extended
+  | superLong
+  | coldGap
+  | unknown
+  deriving DecidableEq, Repr
+
+/-- Whether `evaluateV3` allows reducing working load on the remaining sets. -/
+def v3IntraAllowsLoadDrop
+    (rc : V3RestClass) (setNumber : Nat) (isCircuit : Bool)
+    (isMixedSevere : Bool) (consecutiveFatigueDrops : Nat) : Bool :=
+  match rc with
+  | .coldGap => false
+  | .unknown => decide (setNumber ≤ 1)
+  | .short =>
+    if decide (setNumber ≥ 2) && !isCircuit then
+      isMixedSevere && decide (consecutiveFatigueDrops ≥ 1)
+    else
+      true
+  | .firstSet | .normal | .extended | .superLong => true
+
+/-- Whether `evaluateV3` allows firing Stop-Set (`dropLastSet`) on the remaining sets. -/
+def v3IntraAllowsStopSet
+    (rc : V3RestClass) (setNumber remainingSets : Nat) (isCircuit : Bool) : Bool :=
+  if decide (remainingSets < 2) then false
+  else match rc with
+  | .coldGap => false
+  | .unknown => decide (setNumber ≤ 1)
+  | .short => !(decide (setNumber ≥ 2) && !isCircuit)
+  | .firstSet | .normal | .extended | .superLong => true
+
+/-- Whether `evaluateV3` allows suggesting an intra-session weight increase (`high_performance`). -/
+def v3IntraAllowsLoadIncrease
+    (rc : V3RestClass) (setNumber : Nat) (hasJointPain : Bool) : Bool :=
+  if hasJointPain then false
+  else match rc with
+  | .firstSet | .normal => true
+  | .short | .unknown => decide (setNumber ≤ 1)
+  | .extended | .superLong | .coldGap => false
+
+/-- Priority levels of `ConflictArbiter` (`P0 > P1 > P2 > P3 > P4`). -/
+inductive ArbiterPriority where
+  | P0 | P1 | P2 | P3 | P4
+  deriving DecidableEq, Repr
+
+def ArbiterPriority.rank : ArbiterPriority → Nat
+  | .P0 => 0
+  | .P1 => 1
+  | .P2 => 2
+  | .P3 => 3
+  | .P4 => 4
+
+/-- Confidence gating (`confidencePct < 45` suppressed unless critical safety `P0`). -/
+def arbiterEligible (p : ArbiterPriority) (confidencePct : Nat) : Bool :=
+  p == .P0 || decide (confidencePct ≥ 45)
+
+/-- Strict lexicographic ordering: priority tier first, then confidence descending. -/
+def arbiterHigherPriority (a b : ArbiterPriority) (confA confB : Nat) : Bool :=
+  if a.rank < b.rank then true
+  else if a.rank > b.rank then false
+  else decide (confA ≥ confB)
+
 end TyagaVerifier
